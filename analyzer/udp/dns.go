@@ -1,8 +1,11 @@
 package udp
 
 import (
-	"github.com/apernet/OpenGFW/analyzer"
-	"github.com/apernet/OpenGFW/analyzer/utils"
+	"bytes"
+	"encoding/binary"
+
+	"github.com/q0wkp/omgfw/analyzer"
+	"github.com/q0wkp/omgfw/analyzer/utils"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -10,6 +13,15 @@ import (
 
 const (
 	dnsUDPInvalidCountThreshold = 4
+
+	dnsHeaderSize = 12
+	// dnsTCPMaxKept is how much of a message over TCP is kept. Of a longer one
+	// only the questions are read, which come first.
+	dnsTCPMaxKept = 4096
+	// dnsMaxRecords is how many questions, and how many records of all other
+	// sections together, are read: a message can name a long name with two bytes,
+	// so a few KB of it would otherwise take hundreds, and milliseconds to read.
+	dnsMaxRecords = 8
 )
 
 // DNSAnalyzer is for both DNS over UDP and TCP.
@@ -35,16 +47,7 @@ func (a *DNSAnalyzer) NewUDP(info analyzer.UDPInfo, logger analyzer.Logger) anal
 }
 
 func (a *DNSAnalyzer) NewTCP(info analyzer.TCPInfo, logger analyzer.Logger) analyzer.TCPStream {
-	s := &dnsTCPStream{logger: logger, reqBuf: &utils.ByteBuffer{}, respBuf: &utils.ByteBuffer{}}
-	s.reqLSM = utils.NewLinearStateMachine(
-		s.getReqMessageLength,
-		s.getReqMessage,
-	)
-	s.respLSM = utils.NewLinearStateMachine(
-		s.getRespMessageLength,
-		s.getRespMessage,
-	)
-	return s
+	return &dnsTCPStream{}
 }
 
 type dnsUDPStream struct {
@@ -74,118 +77,134 @@ func (s *dnsUDPStream) Close(limited bool) *analyzer.PropUpdate {
 }
 
 type dnsTCPStream struct {
-	logger analyzer.Logger
+	dir [2]dnsTCPSide // from the client, from the server
+}
 
-	reqBuf     *utils.ByteBuffer
-	reqMap     analyzer.PropMap
-	reqUpdated bool
-	reqLSM     *utils.LinearStateMachine
-	reqDone    bool
-
-	respBuf     *utils.ByteBuffer
-	respMap     analyzer.PropMap
-	respUpdated bool
-	respLSM     *utils.LinearStateMachine
-	respDone    bool
-
-	reqMsgLen  int
-	respMsgLen int
+// dnsTCPSide reads the messages of one direction, each behind its length.
+type dnsTCPSide struct {
+	buf  []byte // the length and the message, as far as they are here
+	skip int    // what is left of a long message
 }
 
 func (s *dnsTCPStream) Feed(rev, start, end bool, skip int, data []byte) (u *analyzer.PropUpdate, done bool) {
 	if skip != 0 {
 		return nil, true
 	}
-	if len(data) == 0 {
-		return nil, false
-	}
-	var update *analyzer.PropUpdate
-	var cancelled bool
+	side := &s.dir[0]
 	if rev {
-		s.respBuf.Append(data)
-		s.respUpdated = false
-		cancelled, s.respDone = s.respLSM.Run()
-		if s.respUpdated {
-			update = &analyzer.PropUpdate{
-				Type: analyzer.PropUpdateReplace,
-				M:    s.respMap,
-			}
-			s.respUpdated = false
-		}
-	} else {
-		s.reqBuf.Append(data)
-		s.reqUpdated = false
-		cancelled, s.reqDone = s.reqLSM.Run()
-		if s.reqUpdated {
-			update = &analyzer.PropUpdate{
-				Type: analyzer.PropUpdateReplace,
-				M:    s.reqMap,
-			}
-			s.reqUpdated = false
-		}
+		side = &s.dir[1]
 	}
-	return update, cancelled || (s.reqDone && s.respDone)
+	m, ok := side.read(data, rev)
+	if m != nil {
+		u = &analyzer.PropUpdate{Type: analyzer.PropUpdateReplace, M: m}
+	}
+	return u, !ok
 }
 
 func (s *dnsTCPStream) Close(limited bool) *analyzer.PropUpdate {
-	s.reqBuf.Reset()
-	s.respBuf.Reset()
-	s.reqMap = nil
-	s.respMap = nil
+	s.dir = [2]dnsTCPSide{}
 	return nil
 }
 
-func (s *dnsTCPStream) getReqMessageLength() utils.LSMAction {
-	bs, ok := s.reqBuf.Get(2, true)
-	if !ok {
-		return utils.LSMActionPause
+// read returns the last message that data completes, with the questions of all
+// of them, and false when this is no DNS.
+func (s *dnsTCPSide) read(data []byte, response bool) (m analyzer.PropMap, ok bool) {
+	for len(data) > 0 {
+		if s.skip > 0 {
+			n := min(s.skip, len(data))
+			s.skip, data = s.skip-n, data[n:]
+			continue
+		}
+		want := 2 + dnsHeaderSize
+		if len(s.buf) >= want {
+			want = 2 + min(s.size(), dnsTCPMaxKept)
+		}
+		n := min(want-len(s.buf), len(data))
+		s.buf, data = append(s.buf, data[:n]...), data[n:]
+		if len(s.buf) < want {
+			break
+		}
+		if want == 2+dnsHeaderSize && !isDNSHeader(s.buf[2:], s.size(), response) {
+			return m, false
+		}
+		if len(s.buf) < 2+min(s.size(), dnsTCPMaxKept) {
+			continue
+		}
+		msg := s.buf[2:]
+		if s.skip = s.size() - len(msg); s.skip > 0 {
+			clear(msg[6:dnsHeaderSize]) // no records but the questions
+		}
+		next := parseDNSMessage(msg)
+		s.buf = nil
+		if next == nil {
+			return m, false
+		}
+		if before, _ := m["questions"].([]analyzer.PropMap); len(before) > 0 {
+			asked, _ := next["questions"].([]analyzer.PropMap)
+			asked = append(before[:len(before):len(before)], asked...)
+			next["questions"] = asked[:min(len(asked), dnsMaxRecords)]
+		}
+		m = next
 	}
-	s.reqMsgLen = int(bs[0])<<8 | int(bs[1])
-	return utils.LSMActionNext
+	return m, true
 }
 
-func (s *dnsTCPStream) getRespMessageLength() utils.LSMAction {
-	bs, ok := s.respBuf.Get(2, true)
-	if !ok {
-		return utils.LSMActionPause
-	}
-	s.respMsgLen = int(bs[0])<<8 | int(bs[1])
-	return utils.LSMActionNext
+func (s *dnsTCPSide) size() int {
+	return int(binary.BigEndian.Uint16(s.buf))
 }
 
-func (s *dnsTCPStream) getReqMessage() utils.LSMAction {
-	bs, ok := s.reqBuf.Get(s.reqMsgLen, true)
-	if !ok {
-		return utils.LSMActionPause
-	}
-	m := parseDNSMessage(bs)
-	if m == nil {
-		// Invalid DNS message
-		return utils.LSMActionCancel
-	}
-	s.reqMap = m
-	s.reqUpdated = true
-	return utils.LSMActionReset
+// isDNSHeader tells whether a message of this size can begin so. The first bytes
+// of another protocol read as a length too, and the message would be waited for.
+func isDNSHeader(h []byte, size int, response bool) bool {
+	opcode := h[2] >> 3 & 15
+	return h[2]>>7 == 1 == response &&
+		opcode <= 6 && opcode != 3 && // the ones that are assigned
+		h[3]&0x40 == 0 && // reserved
+		binary.BigEndian.Uint16(h[4:]) <= 1 && // RFC 9619
+		size >= dnsMinSize(h)
 }
 
-func (s *dnsTCPStream) getRespMessage() utils.LSMAction {
-	bs, ok := s.respBuf.Get(s.respMsgLen, true)
-	if !ok {
-		return utils.LSMActionPause
+// dnsMinSize is the size of a message whose names are all of one byte, by the
+// counts in its header.
+func dnsMinSize(h []byte) int {
+	questions, records := dnsCounts(h)
+	return dnsHeaderSize + questions*5 + records*11
+}
+
+func dnsCounts(h []byte) (questions, records int) {
+	for at := 6; at < dnsHeaderSize; at += 2 {
+		records += int(binary.BigEndian.Uint16(h[at:]))
 	}
-	m := parseDNSMessage(bs)
-	if m == nil {
-		// Invalid DNS message
-		return utils.LSMActionCancel
+	return int(binary.BigEndian.Uint16(h[4:])), records
+}
+
+// withFewRecords returns a message whose header counts no more records than are
+// to be read. What is left out are the last ones.
+func withFewRecords(msg []byte) []byte {
+	questions, records := dnsCounts(msg)
+	if questions <= dnsMaxRecords && records <= dnsMaxRecords {
+		return msg
 	}
-	s.respMap = m
-	s.respUpdated = true
-	return utils.LSMActionReset
+	msg = bytes.Clone(msg)
+	left := dnsMaxRecords
+	if questions > dnsMaxRecords {
+		binary.BigEndian.PutUint16(msg[4:], dnsMaxRecords)
+		left = 0
+	}
+	for at := 6; at < dnsHeaderSize; at += 2 {
+		n := int(binary.BigEndian.Uint16(msg[at:]))
+		binary.BigEndian.PutUint16(msg[at:], uint16(min(n, left)))
+		left = max(0, left-n)
+	}
+	return msg
 }
 
 func parseDNSMessage(msg []byte) analyzer.PropMap {
+	if len(msg) < dnsHeaderSize || len(msg) < dnsMinSize(msg) {
+		return nil
+	}
 	dns := &layers.DNS{}
-	err := dns.DecodeFromBytes(msg, gopacket.NilDecodeFeedback)
+	err := dns.DecodeFromBytes(withFewRecords(msg), gopacket.NilDecodeFeedback)
 	if err != nil {
 		// Not a DNS packet
 		return nil
@@ -212,26 +231,18 @@ func parseDNSMessage(msg []byte) analyzer.PropMap {
 		}
 		m["questions"] = mQuestions
 	}
-	if len(dns.Answers) > 0 {
-		mAnswers := make([]analyzer.PropMap, len(dns.Answers))
-		for i, rr := range dns.Answers {
-			mAnswers[i] = dnsRRToPropMap(rr)
+	for _, section := range []struct {
+		name    string
+		records []layers.DNSResourceRecord
+	}{{"answers", dns.Answers}, {"authorities", dns.Authorities}, {"additionals", dns.Additionals}} {
+		if len(section.records) == 0 {
+			continue
 		}
-		m["answers"] = mAnswers
-	}
-	if len(dns.Authorities) > 0 {
-		mAuthorities := make([]analyzer.PropMap, len(dns.Authorities))
-		for i, rr := range dns.Authorities {
-			mAuthorities[i] = dnsRRToPropMap(rr)
+		maps := make([]analyzer.PropMap, len(section.records))
+		for i, rr := range section.records {
+			maps[i] = dnsRRToPropMap(rr)
 		}
-		m["authorities"] = mAuthorities
-	}
-	if len(dns.Additionals) > 0 {
-		mAdditionals := make([]analyzer.PropMap, len(dns.Additionals))
-		for i, rr := range dns.Additionals {
-			mAdditionals[i] = dnsRRToPropMap(rr)
-		}
-		m["additionals"] = mAdditionals
+		m[section.name] = maps
 	}
 	return m
 }

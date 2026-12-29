@@ -1,9 +1,10 @@
 package tcp
 
 import (
-	"github.com/apernet/OpenGFW/analyzer"
-	"github.com/apernet/OpenGFW/analyzer/internal"
-	"github.com/apernet/OpenGFW/analyzer/utils"
+	"github.com/q0wkp/omgfw/analyzer"
+	"github.com/q0wkp/omgfw/analyzer/internal"
+	"github.com/q0wkp/omgfw/analyzer/internal/hello"
+	"github.com/q0wkp/omgfw/analyzer/utils"
 )
 
 var _ analyzer.TCPAnalyzer = (*TLSAnalyzer)(nil)
@@ -64,9 +65,15 @@ func (s *tlsStream) Feed(rev, start, end bool, skip int, data []byte) (u *analyz
 	var update *analyzer.PropUpdate
 	var cancelled bool
 	if rev {
+		if s.respDone {
+			return nil, false // only the hello is read
+		}
 		s.respBuf.Append(data)
 		s.respUpdated = false
 		cancelled, s.respDone = s.respLSM.Run()
+		if s.respDone {
+			s.respBuf.Reset()
+		}
 		if s.respUpdated {
 			update = &analyzer.PropUpdate{
 				Type: analyzer.PropUpdateMerge,
@@ -75,9 +82,15 @@ func (s *tlsStream) Feed(rev, start, end bool, skip int, data []byte) (u *analyz
 			s.respUpdated = false
 		}
 	} else {
+		if s.reqDone {
+			return nil, false // only the hello is read
+		}
 		s.reqBuf.Append(data)
 		s.reqUpdated = false
 		cancelled, s.reqDone = s.reqLSM.Run()
+		if s.reqDone {
+			s.reqBuf.Reset()
+		}
 		if s.reqUpdated {
 			update = &analyzer.PropUpdate{
 				Type: analyzer.PropUpdateMerge,
@@ -187,10 +200,14 @@ func (s *tlsStream) parseClientHelloData() utils.LSMAction {
 		// Not a full client hello yet
 		return utils.LSMActionPause
 	}
+	raw := chBuf.Buf
 	m := internal.ParseTLSClientHelloMsgData(chBuf)
 	if m == nil {
 		return utils.LSMActionCancel
 	} else {
+		if ch, ok := hello.ParseClientHello(raw); ok {
+			m["ja3"], m["ja4"] = ch.JA3(), ch.JA4('t')
+		}
 		s.reqUpdated = true
 		s.reqMap = m
 		return utils.LSMActionNext

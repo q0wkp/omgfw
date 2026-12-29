@@ -5,8 +5,8 @@ import (
 	"net"
 	"strconv"
 
-	"github.com/apernet/OpenGFW/analyzer"
-	"github.com/apernet/OpenGFW/modifier"
+	"github.com/q0wkp/omgfw/analyzer"
+	"github.com/q0wkp/omgfw/modifier"
 )
 
 type Action int
@@ -80,9 +80,25 @@ func (i StreamInfo) DstString() string {
 	return net.JoinHostPort(i.DstIP.String(), strconv.Itoa(int(i.DstPort)))
 }
 
+// RuleMatch names one rule that matched a stream.
+type RuleMatch struct {
+	// Rule is the rule's name.
+	Rule string
+	// Action is the action the rule asks for, ActionMaybe for a rule that only logs.
+	Action Action
+	// Props holds what the rule matched on: the properties, as they were when
+	// it matched, of the analyzers its expression names. It is empty for a rule
+	// that names none (one on addresses and ports alone), never nil.
+	Props analyzer.CombinedPropMap
+}
+
 type MatchResult struct {
 	Action      Action
 	ModInstance modifier.Instance
+	// Matches lists, in rule order, the rules that matched in this evaluation:
+	// the rules that only log, and last the rule that decided Action, if one did.
+	// The caller logs them; a ruleset does not log matches itself.
+	Matches []RuleMatch
 }
 
 type Ruleset interface {
@@ -96,7 +112,6 @@ type Ruleset interface {
 
 // Logger is the logging interface for the ruleset.
 type Logger interface {
-	Log(info StreamInfo, name string)
 	MatchError(info StreamInfo, name string, err error)
 }
 

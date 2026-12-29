@@ -3,8 +3,8 @@ package tcp
 import (
 	"net"
 
-	"github.com/apernet/OpenGFW/analyzer"
-	"github.com/apernet/OpenGFW/analyzer/utils"
+	"github.com/q0wkp/omgfw/analyzer"
+	"github.com/q0wkp/omgfw/analyzer/utils"
 )
 
 const (
@@ -43,6 +43,10 @@ const (
 )
 
 var _ analyzer.Analyzer = (*SocksAnalyzer)(nil)
+
+// socksMaxMessage is how long a message of a handshake can be that is still
+// waited for. The longest is a SOCKS 4a request with a user and a host name.
+const socksMaxMessage = 1024
 
 type SocksAnalyzer struct{}
 
@@ -104,9 +108,16 @@ func (s *socksStream) Feed(rev, start, end bool, skip int, data []byte) (u *anal
 	var update *analyzer.PropUpdate
 	var cancelled bool
 	if rev {
+		if s.respDone {
+			return nil, false // what is carried, not the handshake
+		}
 		s.respBuf.Append(data)
 		s.respUpdated = false
 		cancelled, s.respDone = s.respLSM.Run()
+		if s.respDone {
+			s.respBuf.Reset()
+		}
+		cancelled = cancelled || s.respBuf.Len() > socksMaxMessage
 		if s.respUpdated {
 			update = &analyzer.PropUpdate{
 				Type: analyzer.PropUpdateMerge,
@@ -115,9 +126,16 @@ func (s *socksStream) Feed(rev, start, end bool, skip int, data []byte) (u *anal
 			s.respUpdated = false
 		}
 	} else {
+		if s.reqDone {
+			return nil, false // what is carried, not the handshake
+		}
 		s.reqBuf.Append(data)
 		s.reqUpdated = false
 		cancelled, s.reqDone = s.reqLSM.Run()
+		if s.reqDone {
+			s.reqBuf.Reset()
+		}
+		cancelled = cancelled || s.reqBuf.Len() > socksMaxMessage
 		if s.reqUpdated {
 			update = &analyzer.PropUpdate{
 				Type: analyzer.PropUpdateMerge,

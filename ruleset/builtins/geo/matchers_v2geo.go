@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/apernet/OpenGFW/ruleset/builtins/geo/v2geo"
+	"github.com/q0wkp/omgfw/ruleset/builtins/geo/v2geo"
 )
 
 var _ hostMatcher = (*geoipMatcher)(nil)

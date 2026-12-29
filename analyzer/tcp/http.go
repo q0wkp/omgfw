@@ -5,11 +5,16 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/apernet/OpenGFW/analyzer"
-	"github.com/apernet/OpenGFW/analyzer/utils"
+	"github.com/q0wkp/omgfw/analyzer"
+	"github.com/q0wkp/omgfw/analyzer/utils"
 )
 
 var _ analyzer.TCPAnalyzer = (*HTTPAnalyzer)(nil)
+
+// httpMaxHeaders is how many header lines of a message become properties. The
+// limit on its size allows for a thousand that are nearly empty, each of which
+// takes more memory than it has bytes.
+const httpMaxHeaders = 64
 
 type HTTPAnalyzer struct{}
 
@@ -64,6 +69,9 @@ func (s *httpStream) Feed(rev, start, end bool, skip int, data []byte) (u *analy
 	var update *analyzer.PropUpdate
 	var cancelled bool
 	if rev {
+		if s.respDone {
+			return nil, false // what follows the headers is not read
+		}
 		s.respBuf.Append(data)
 		s.respUpdated = false
 		cancelled, s.respDone = s.respLSM.Run()
@@ -75,6 +83,9 @@ func (s *httpStream) Feed(rev, start, end bool, skip int, data []byte) (u *analy
 			s.respUpdated = false
 		}
 	} else {
+		if s.reqDone {
+			return nil, false
+		}
 		s.reqBuf.Append(data)
 		s.reqUpdated = false
 		cancelled, s.reqDone = s.reqLSM.Run()
@@ -86,6 +97,12 @@ func (s *httpStream) Feed(rev, start, end bool, skip int, data []byte) (u *analy
 			s.reqUpdated = false
 		}
 	}
+	if s.reqDone {
+		s.reqBuf.Reset()
+	}
+	if s.respDone {
+		s.respBuf.Reset()
+	}
 	return update, cancelled || (s.reqDone && s.respDone)
 }
 
@@ -93,6 +110,9 @@ func (s *httpStream) parseRequestLine() utils.LSMAction {
 	// Find the end of the request line
 	line, ok := s.reqBuf.GetUntil([]byte("\r\n"), true, true)
 	if !ok {
+		if b := s.reqBuf.Buf; len(b) > 0 && !isHTTPToken(b[0]) {
+			return utils.LSMActionCancel // no method
+		}
 		// No end of line yet, but maybe we just need more data
 		return utils.LSMActionPause
 	}
@@ -117,10 +137,18 @@ func (s *httpStream) parseRequestLine() utils.LSMAction {
 	return utils.LSMActionNext
 }
 
+// isHTTPToken tells whether a method can hold the character (RFC 9110, 5.6.2).
+func isHTTPToken(c byte) bool {
+	return c > ' ' && c < 0x7f && !strings.ContainsRune("\"(),/:;<=>?@[\\]{}", rune(c))
+}
+
 func (s *httpStream) parseResponseLine() utils.LSMAction {
 	// Find the end of the response line
 	line, ok := s.respBuf.GetUntil([]byte("\r\n"), true, true)
 	if !ok {
+		if b := s.respBuf.Buf; string(b[:min(len(b), 5)]) != "HTTP/"[:min(len(b), 5)] {
+			return utils.LSMActionCancel
+		}
 		// No end of line yet, but maybe we just need more data
 		return utils.LSMActionPause
 	}
@@ -157,6 +185,9 @@ func (s *httpStream) parseHeaders(buf *utils.ByteBuffer) (utils.LSMAction, analy
 		if !ok {
 			// Invalid header
 			return utils.LSMActionCancel, nil
+		}
+		if len(headerMap) == httpMaxHeaders {
+			continue
 		}
 		// Normalize header keys to lowercase
 		headerMap[strings.ToLower(string(bytes.TrimSpace(key)))] = string(bytes.TrimSpace(value))

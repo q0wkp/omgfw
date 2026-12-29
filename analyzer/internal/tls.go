@@ -1,8 +1,8 @@
 package internal
 
 import (
-	"github.com/apernet/OpenGFW/analyzer"
-	"github.com/apernet/OpenGFW/analyzer/utils"
+	"github.com/q0wkp/omgfw/analyzer"
+	"github.com/q0wkp/omgfw/analyzer/utils"
 )
 
 // TLS record types.

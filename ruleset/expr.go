@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -17,13 +18,15 @@ import (
 	"github.com/expr-lang/expr/vm"
 	"gopkg.in/yaml.v3"
 
-	"github.com/apernet/OpenGFW/analyzer"
-	"github.com/apernet/OpenGFW/modifier"
-	"github.com/apernet/OpenGFW/ruleset/builtins"
-	"github.com/apernet/OpenGFW/ruleset/builtins/geo"
+	"github.com/q0wkp/omgfw/analyzer"
+	"github.com/q0wkp/omgfw/modifier"
+	"github.com/q0wkp/omgfw/ruleset/builtins"
+	"github.com/q0wkp/omgfw/ruleset/builtins/geo"
 )
 
 // ExprRule is the external representation of an expression rule.
+// Every match of a rule is logged, once per stream. Log marks a rule without
+// an action, which does nothing else; on a rule with an action it changes nothing.
 type ExprRule struct {
 	Name     string        `yaml:"name"`
 	Action   string        `yaml:"action"`
@@ -50,8 +53,8 @@ func ExprRulesFromYAML(file string) ([]ExprRule, error) {
 // compiledExprRule is the internal, compiled representation of an expression rule.
 type compiledExprRule struct {
 	Name        string
-	Action      *Action // fallthrough if nil
-	Log         bool
+	Action      *Action  // fallthrough if nil: the rule only logs
+	Analyzers   []string // the analyzers the expression names, sorted
 	ModInstance modifier.Instance
 	Program     *vm.Program
 }
@@ -68,8 +71,21 @@ func (r *exprRuleset) Analyzers(info StreamInfo) []analyzer.Analyzer {
 	return r.Ans
 }
 
+// props returns the properties of the stream that the rule's expression can
+// have looked at: those of the analyzers it names.
+func (r *compiledExprRule) props(info StreamInfo) analyzer.CombinedPropMap {
+	props := make(analyzer.CombinedPropMap, len(r.Analyzers))
+	for _, name := range r.Analyzers {
+		if p := info.Props[name]; len(p) != 0 {
+			props[name] = p
+		}
+	}
+	return props
+}
+
 func (r *exprRuleset) Match(info StreamInfo) MatchResult {
 	env := streamInfoToExprEnv(info)
+	var matches []RuleMatch
 	for _, rule := range r.Rules {
 		v, err := vm.Run(rule.Program, env)
 		if err != nil {
@@ -78,20 +94,20 @@ func (r *exprRuleset) Match(info StreamInfo) MatchResult {
 			continue
 		}
 		if vBool, ok := v.(bool); ok && vBool {
-			if rule.Log {
-				r.Logger.Log(info, rule.Name)
-			}
 			if rule.Action != nil {
 				return MatchResult{
 					Action:      *rule.Action,
 					ModInstance: rule.ModInstance,
+					Matches:     append(matches, RuleMatch{Rule: rule.Name, Action: *rule.Action, Props: rule.props(info)}),
 				}
 			}
+			matches = append(matches, RuleMatch{Rule: rule.Name, Action: ActionMaybe, Props: rule.props(info)})
 		}
 	}
-	// No match
+	// No rule decided
 	return MatchResult{
-		Action: ActionMaybe,
+		Action:  ActionMaybe,
+		Matches: matches,
 	}
 }
 
@@ -139,6 +155,7 @@ func CompileExprRules(rules []ExprRule, ans []analyzer.Analyzer, mods []modifier
 		if patcher.Err != nil {
 			return nil, fmt.Errorf("rule %q failed to patch expression: %w", rule.Name, patcher.Err)
 		}
+		var ruleAns []string
 		for name := range visitor.Identifiers {
 			// Skip built-in analyzers & user-defined variables
 			if isBuiltInAnalyzer(name) || visitor.Variables[name] {
@@ -154,13 +171,15 @@ func CompileExprRules(rules []ExprRule, ans []analyzer.Analyzer, mods []modifier
 			} else if a, ok := fullAnMap[name]; ok {
 				// Analyzer, add to dependency map
 				depAnMap[name] = a
+				ruleAns = append(ruleAns, name)
 			}
 		}
+		sort.Strings(ruleAns)
 		cr := compiledExprRule{
-			Name:    rule.Name,
-			Action:  action,
-			Log:     rule.Log,
-			Program: program,
+			Name:      rule.Name,
+			Action:    action,
+			Analyzers: ruleAns,
+			Program:   program,
 		}
 		if action != nil && *action == ActionModify {
 			mod, ok := fullModMap[rule.Modifier.Name]

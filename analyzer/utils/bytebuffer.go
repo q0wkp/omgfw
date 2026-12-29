@@ -24,7 +24,7 @@ func (b *ByteBuffer) Get(length int, consume bool) (data []byte, ok bool) {
 	}
 	data = b.Buf[:length]
 	if consume {
-		b.Buf = b.Buf[length:]
+		_ = b.Skip(length)
 	}
 	return data, true
 }
@@ -91,6 +91,9 @@ func (b *ByteBuffer) Skip(length int) bool {
 		return false
 	}
 	b.Buf = b.Buf[length:]
+	if len(b.Buf) == 0 {
+		b.Buf = nil // its memory is not kept for data that may never come
+	}
 	return true
 }
 

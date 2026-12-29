@@ -8,7 +8,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/apernet/OpenGFW/analyzer"
+	"github.com/q0wkp/omgfw/analyzer"
 )
 
 func TestQuicStreamParsing_ClientHello(t *testing.T) {

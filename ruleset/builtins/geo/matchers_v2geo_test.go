@@ -4,7 +4,7 @@ import (
 	"net"
 	"testing"
 
-	"github.com/apernet/OpenGFW/ruleset/builtins/geo/v2geo"
+	"github.com/q0wkp/omgfw/ruleset/builtins/geo/v2geo"
 )
 
 func TestGeoIPMatcherSortsNetworks(t *testing.T) {

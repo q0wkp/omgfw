@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/apernet/OpenGFW/analyzer"
+	"github.com/q0wkp/omgfw/analyzer"
 )
 
 func TestHTTPParsing_Request(t *testing.T) {

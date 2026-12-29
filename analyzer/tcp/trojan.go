@@ -3,7 +3,7 @@ package tcp
 import (
 	"bytes"
 
-	"github.com/apernet/OpenGFW/analyzer"
+	"github.com/q0wkp/omgfw/analyzer"
 )
 
 var _ analyzer.TCPAnalyzer = (*TrojanAnalyzer)(nil)
@@ -42,7 +42,7 @@ type trojanStream struct {
 }
 
 func newTrojanStream(logger analyzer.Logger) *trojanStream {
-	return &trojanStream{logger: logger}
+	return &trojanStream{logger: logger, first: true}
 }
 
 func (s *trojanStream) Feed(rev, start, end bool, skip int, data []byte) (u *analyzer.PropUpdate, done bool) {

@@ -4,7 +4,7 @@ import (
 	"errors"
 	"net"
 
-	"github.com/apernet/OpenGFW/modifier"
+	"github.com/q0wkp/omgfw/modifier"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"

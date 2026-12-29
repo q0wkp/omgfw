@@ -1,15 +1,19 @@
 package udp
 
 import (
-	"github.com/apernet/OpenGFW/analyzer"
-	"github.com/apernet/OpenGFW/analyzer/internal"
-	"github.com/apernet/OpenGFW/analyzer/udp/internal/quic"
-	"github.com/apernet/OpenGFW/analyzer/utils"
+	"github.com/q0wkp/omgfw/analyzer"
+	"github.com/q0wkp/omgfw/analyzer/internal"
+	"github.com/q0wkp/omgfw/analyzer/internal/quic"
+	"github.com/q0wkp/omgfw/analyzer/utils"
 )
 
 const (
-	quicInvalidCountThreshold = 4
-	quicMaxClientPackets      = 8
+	// quicInvalidCountThreshold is how many of the client's packets may be no
+	// readable Initial. Some clients send a few of junk before the first, against
+	// programs that look at a stream's first packet only.
+	quicInvalidCountThreshold = 8
+	// quicMaxClientPackets is how many Initials the ClientHello may take
+	quicMaxClientPackets = 8
 )
 
 var (
@@ -49,7 +53,6 @@ func (s *quicStream) Feed(rev bool, data []byte) (u *analyzer.PropUpdate, done b
 		return nil, false
 	}
 
-	s.packetCount++
 	defer func() {
 		if s.packetCount >= quicMaxClientPackets {
 			done = true
@@ -63,6 +66,7 @@ func (s *quicStream) Feed(rev bool, data []byte) (u *analyzer.PropUpdate, done b
 		s.invalidCount++
 		return nil, s.invalidCount >= quicInvalidCountThreshold
 	}
+	s.packetCount++
 	pl := s.crypto.Stream()
 	if len(pl) < 4 {
 		return nil, false

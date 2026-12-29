@@ -2,26 +2,29 @@ package engine
 
 import (
 	"context"
+	"net"
+	"sync/atomic"
+	"time"
 
-	"github.com/apernet/OpenGFW/io"
-	"github.com/apernet/OpenGFW/ruleset"
+	"github.com/q0wkp/omgfw/io"
+	"github.com/q0wkp/omgfw/ruleset"
 
 	"github.com/bwmarrin/snowflake"
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
-	"github.com/google/gopacket/reassembly"
 )
 
 const (
 	defaultChanSize                         = 64
 	defaultTCPMaxBufferedPagesTotal         = 4096
 	defaultTCPMaxBufferedPagesPerConnection = 64
+	defaultTCPMaxStreams                    = 4096
 	defaultUDPMaxStreams                    = 4096
 )
 
 type workerPacket struct {
-	StreamID   uint32
 	Packet     gopacket.Packet
+	Reply      bool // the kernel takes the sender for the side that did not open the connection
 	SetVerdict func(io.Verdict, []byte) error
 }
 
@@ -31,8 +34,7 @@ type worker struct {
 	logger     Logger
 
 	tcpStreamFactory *tcpStreamFactory
-	tcpStreamPool    *reassembly.StreamPool
-	tcpAssembler     *reassembly.Assembler
+	tcpStreamManager *tcpStreamManager
 
 	udpStreamFactory *udpStreamFactory
 	udpStreamManager *udpStreamManager
@@ -45,9 +47,26 @@ type workerConfig struct {
 	ChanSize                   int
 	Logger                     Logger
 	Ruleset                    ruleset.Ruleset
+	Monitor                    bool
 	TCPMaxBufferedPagesTotal   int
 	TCPMaxBufferedPagesPerConn int
+	TCPMaxStreams              int
 	UDPMaxStreams              int
+	Missed                     *missedStreams
+	Now                        func() time.Time
+}
+
+// missedStreams counts, for all workers, the streams that the analyzers could
+// not judge.
+type missedStreams struct {
+	unseen atomic.Uint64 // their beginning was not seen
+	pushed atomic.Uint64 // they gave way to newer ones
+	from   atomic.Value  // a string: the address that opened the last of those
+}
+
+func (m *missedStreams) pushedOut(client net.IP) {
+	m.from.Store(client.String())
+	m.pushed.Add(1)
 }
 
 func (c *workerConfig) fillDefaults() {
@@ -59,6 +78,15 @@ func (c *workerConfig) fillDefaults() {
 	}
 	if c.TCPMaxBufferedPagesPerConn <= 0 {
 		c.TCPMaxBufferedPagesPerConn = defaultTCPMaxBufferedPagesPerConnection
+	}
+	if c.TCPMaxStreams <= 0 {
+		c.TCPMaxStreams = defaultTCPMaxStreams
+	}
+	if c.Missed == nil {
+		c.Missed = new(missedStreams)
+	}
+	if c.Now == nil {
+		c.Now = time.Now
 	}
 	if c.UDPMaxStreams <= 0 {
 		c.UDPMaxStreams = defaultUDPMaxStreams
@@ -75,29 +103,30 @@ func newWorker(config workerConfig) (*worker, error) {
 		WorkerID: config.ID,
 		Logger:   config.Logger,
 		Node:     sfNode,
+		Monitor:  config.Monitor,
 		Ruleset:  config.Ruleset,
 	}
-	tcpStreamPool := reassembly.NewStreamPool(tcpSF)
-	tcpAssembler := reassembly.NewAssembler(tcpStreamPool)
-	tcpAssembler.MaxBufferedPagesTotal = config.TCPMaxBufferedPagesTotal
-	tcpAssembler.MaxBufferedPagesPerConnection = config.TCPMaxBufferedPagesPerConn
+	tcpSM, err := newTCPStreamManager(tcpSF, config.TCPMaxStreams,
+		config.TCPMaxBufferedPagesTotal, config.TCPMaxBufferedPagesPerConn, config.Missed)
+	if err != nil {
+		return nil, err
+	}
+	tcpSM.now = config.Now
 	udpSF := &udpStreamFactory{
 		WorkerID: config.ID,
 		Logger:   config.Logger,
 		Node:     sfNode,
+		Monitor:  config.Monitor,
 		Ruleset:  config.Ruleset,
 	}
-	udpSM, err := newUDPStreamManager(udpSF, config.UDPMaxStreams)
-	if err != nil {
-		return nil, err
-	}
+	udpSM := newUDPStreamManager(udpSF, config.UDPMaxStreams, config.Missed)
+	udpSM.now = config.Now
 	return &worker{
 		id:                 config.ID,
 		packetChan:         make(chan *workerPacket, config.ChanSize),
 		logger:             config.Logger,
 		tcpStreamFactory:   tcpSF,
-		tcpStreamPool:      tcpStreamPool,
-		tcpAssembler:       tcpAssembler,
+		tcpStreamManager:   tcpSM,
 		udpStreamFactory:   udpSF,
 		udpStreamManager:   udpSM,
 		modSerializeBuffer: gopacket.NewSerializeBuffer(),
@@ -120,7 +149,7 @@ func (w *worker) Run(ctx context.Context) {
 				// Closed
 				return
 			}
-			v, b := w.handle(wPkt.StreamID, wPkt.Packet)
+			v, b := w.handle(wPkt.Packet, wPkt.Reply)
 			_ = wPkt.SetVerdict(v, b)
 		}
 	}
@@ -133,7 +162,7 @@ func (w *worker) UpdateRuleset(r ruleset.Ruleset) error {
 	return w.udpStreamFactory.UpdateRuleset(r)
 }
 
-func (w *worker) handle(streamID uint32, p gopacket.Packet) (io.Verdict, []byte) {
+func (w *worker) handle(p gopacket.Packet, reply bool) (io.Verdict, []byte) {
 	netLayer, trLayer := p.NetworkLayer(), p.TransportLayer()
 	if netLayer == nil || trLayer == nil {
 		// Invalid packet
@@ -142,9 +171,9 @@ func (w *worker) handle(streamID uint32, p gopacket.Packet) (io.Verdict, []byte)
 	ipFlow := netLayer.NetworkFlow()
 	switch tr := trLayer.(type) {
 	case *layers.TCP:
-		return w.handleTCP(ipFlow, p.Metadata(), tr), nil
+		return io.Verdict(w.tcpStreamManager.Match(ipFlow, tr, reply)), nil
 	case *layers.UDP:
-		v, modPayload := w.handleUDP(streamID, ipFlow, tr)
+		v, modPayload := w.handleUDP(ipFlow, tr, reply)
 		if v == io.VerdictAcceptModify && modPayload != nil {
 			tr.Payload = modPayload
 			_ = tr.SetNetworkLayerForChecksum(netLayer)
@@ -167,19 +196,10 @@ func (w *worker) handle(streamID uint32, p gopacket.Packet) (io.Verdict, []byte)
 	}
 }
 
-func (w *worker) handleTCP(ipFlow gopacket.Flow, pMeta *gopacket.PacketMetadata, tcp *layers.TCP) io.Verdict {
-	ctx := &tcpContext{
-		PacketMetadata: pMeta,
-		Verdict:        tcpVerdictAccept,
-	}
-	w.tcpAssembler.AssembleWithContext(ipFlow, tcp, ctx)
-	return io.Verdict(ctx.Verdict)
-}
-
-func (w *worker) handleUDP(streamID uint32, ipFlow gopacket.Flow, udp *layers.UDP) (io.Verdict, []byte) {
+func (w *worker) handleUDP(ipFlow gopacket.Flow, udp *layers.UDP, reply bool) (io.Verdict, []byte) {
 	ctx := &udpContext{
 		Verdict: udpVerdictAccept,
 	}
-	w.udpStreamManager.MatchWithContext(streamID, ipFlow, udp, ctx)
+	w.udpStreamManager.MatchWithContext(ipFlow, udp, ctx, reply)
 	return io.Verdict(ctx.Verdict), ctx.Packet
 }

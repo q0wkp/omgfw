@@ -1,6 +1,6 @@
 package main
 
-import "github.com/apernet/OpenGFW/cmd"
+import "github.com/q0wkp/omgfw/cmd"
 
 func main() {
 	cmd.Execute()

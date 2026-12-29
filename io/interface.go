@@ -24,6 +24,9 @@ const (
 type Packet interface {
 	// StreamID is the ID of the stream the packet belongs to.
 	StreamID() uint32
+	// Reply tells that the sender is not the side that opened the connection,
+	// which is known also when the connection is older than the packet IO.
+	Reply() bool
 	// Data is the raw packet data, starting with the IP header.
 	Data() []byte
 }
@@ -45,6 +48,16 @@ type PacketIO interface {
 	ProtectedDialContext(ctx context.Context, network, address string) (net.Conn, error)
 	// Close closes the packet IO.
 	Close() error
+}
+
+// DropCounter is implemented by a PacketIO that can tell how many packets were
+// lost on their way to its callback. They did not pass: the kernel dropped them.
+type DropCounter interface {
+	// Dropped returns the numbers since the queue was opened: of packets that
+	// found the socket's buffer full, and of packets that found the queue full.
+	// The second is known only to a program that may read the kernel's own
+	// counters; err says why when it is not.
+	Dropped() (socket, queue uint64, err error)
 }
 
 type ErrInvalidPacket struct {

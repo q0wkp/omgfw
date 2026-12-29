@@ -6,7 +6,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/apernet/OpenGFW/ruleset/builtins/geo/v2geo"
+	"github.com/q0wkp/omgfw/ruleset/builtins/geo/v2geo"
 )
 
 const (
